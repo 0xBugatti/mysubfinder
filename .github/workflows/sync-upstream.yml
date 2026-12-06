@@ -1,0 +1,107 @@
+name: 🔄 Sync with upstream subfinder
+
+# GitHub has no automatic fork sync (only the "Sync fork" button), so this does
+# the same thing every day:
+#   1. dev and main become exact copies of projectdiscovery/subfinder.
+#   2. dev is merged into mysubfinder (this repo's default branch, which carries
+#      our own changes), after checking that the result builds.
+#
+# It uses GITHUB_TOKEN. GitHub refuses pushes from that token that change files
+# under .github/workflows, so when upstream edits its CI files the sync fails
+# and an issue is opened with the manual steps.
+
+on:
+  schedule:
+    - cron: "23 4 * * *" # daily, 04:23 UTC
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  issues: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+env:
+  TARGET: mysubfinder
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update dev and main from upstream
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          for branch in dev main; do
+            gh api -X POST "repos/$REPO/merge-upstream" -f branch="$branch" --jq '"\(.merge_type): \(.message)"'
+          done
+
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TARGET }}
+          fetch-depth: 0
+
+      - name: Merge dev into ${{ env.TARGET }}
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch origin dev
+          if git merge-base --is-ancestor origin/dev HEAD; then
+            echo "Already up to date with dev."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git merge --no-edit origin/dev
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v6
+        if: steps.merge.outputs.changed == 'true'
+        with:
+          go-version-file: go.mod
+
+      - name: Check the merge builds
+        if: steps.merge.outputs.changed == 'true'
+        run: |
+          go build ./...
+          go vet ./...
+
+      - name: Push ${{ env.TARGET }}
+        if: steps.merge.outputs.changed == 'true'
+        run: git push origin "HEAD:$TARGET"
+
+      - name: Open or update an issue when the sync fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Upstream sync failed"
+          number=$(gh issue list -R "$REPO" --state open --search "in:title \"$title\"" --json number --jq '.[0].number // empty')
+          if [ -n "$number" ]; then
+            gh issue comment "$number" -R "$REPO" --body "Failed again: $RUN_URL"
+            exit 0
+          fi
+          gh issue create -R "$REPO" --title "$title" --body-file - <<EOF
+          The daily sync with projectdiscovery/subfinder failed: $RUN_URL
+
+          **If the log mentions \`workflows\` permission** (upstream changed its CI files):
+          1. On the repository page, switch to \`dev\`, click **Sync fork → Update branch**. Do the same for \`main\`.
+          2. Open a pull request from \`dev\` into \`$TARGET\` and merge it.
+
+          **If the merge step reports a conflict** (usually upstream edited code one of our changes also touches):
+          \`\`\`
+          git fetch origin
+          git checkout $TARGET
+          git merge origin/dev     # resolve the conflicts, then
+          git push origin $TARGET
+          \`\`\`
+
+          **If the build check failed**, the merge itself worked but the result doesn't compile; fix it on a branch and merge into \`$TARGET\`.
+
+          Close this issue once \`$TARGET\` is up to date. Run the workflow again from the Actions tab to confirm.
+          EOF
