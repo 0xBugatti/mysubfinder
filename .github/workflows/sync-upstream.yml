@@ -6,9 +6,10 @@ name: 🔄 Sync with upstream subfinder
 #   2. dev is merged into mysubfinder (this repo's default branch, which carries
 #      our own changes), after checking that the result builds.
 #
-# It uses GITHUB_TOKEN. GitHub refuses pushes from that token that change files
-# under .github/workflows, so when upstream edits its CI files the sync fails
-# and an issue is opened with the manual steps.
+# Updates use the SYNC_TOKEN secret, a token with the `workflow` scope, so
+# upstream edits to .github/workflows sync too. Without that secret it falls
+# back to GITHUB_TOKEN, which GitHub stops from pushing workflow-file changes.
+# Any failure opens an issue with the manual steps.
 
 on:
   schedule:
@@ -32,9 +33,11 @@ jobs:
     steps:
       - name: Update dev and main from upstream
         env:
-          GH_TOKEN: ${{ github.token }}
+          GH_TOKEN: ${{ secrets.SYNC_TOKEN || github.token }}
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
           REPO: ${{ github.repository }}
         run: |
+          echo "Using SYNC_TOKEN: $HAS_SYNC_TOKEN"
           for branch in dev main; do
             gh api -X POST "repos/$REPO/merge-upstream" -f branch="$branch" --jq '"\(.merge_type): \(.message)"'
           done
@@ -43,6 +46,7 @@ jobs:
         with:
           ref: ${{ env.TARGET }}
           fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || github.token }}
 
       - name: Merge dev into ${{ env.TARGET }}
         id: merge
@@ -89,9 +93,11 @@ jobs:
           gh issue create -R "$REPO" --title "$title" --body-file - <<EOF
           The daily sync with projectdiscovery/subfinder failed: $RUN_URL
 
-          **If the log mentions \`workflows\` permission** (upstream changed its CI files):
-          1. On the repository page, switch to \`dev\`, click **Sync fork → Update branch**. Do the same for \`main\`.
-          2. Open a pull request from \`dev\` into \`$TARGET\` and merge it.
+          **If the log shows a 401 or mentions \`workflows\` permission**, the SYNC_TOKEN secret is missing, expired or revoked. Store a fresh token, then run this workflow again:
+          \`\`\`
+          gh auth token | gh secret set SYNC_TOKEN -R $REPO
+          \`\`\`
+          Or sync by hand: on the repository page switch to \`dev\` and click **Sync fork → Update branch** (same for \`main\`), then open a pull request from \`dev\` into \`$TARGET\` and merge it.
 
           **If the merge step reports a conflict** (usually upstream edited code one of our changes also touches):
           \`\`\`
